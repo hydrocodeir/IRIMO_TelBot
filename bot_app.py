@@ -14,6 +14,7 @@ from telebot.apihelper import ApiTelegramException
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 import polars as pl
+from station_summary import StationSummary, build_station_summaries, format_station_summary
 
 # ---------- CONFIG ----------
 import dotenv
@@ -171,6 +172,7 @@ REGION_TO_STATIONS: dict[str, list[str]] = {}
 # Precomputed cache for (region, station)->(min_date, max_date)
 # Built once at startup (fast lookups; no parquet scan on user clicks).
 DATE_RANGE_CACHE: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+STATION_SUMMARY_CACHE: dict[tuple[str, str], StationSummary] = {}
 
 def _build_region_station_cache():
     global REGIONS, REGION_TO_STATIONS
@@ -187,30 +189,21 @@ def _build_region_station_cache():
     REGIONS = sorted(REGION_TO_STATIONS.keys())
 
 
-def _build_date_range_cache():
-    """Precompute min/max date for every (region, station) at startup."""
-    global DATE_RANGE_CACHE
+def _build_station_summary_cache():
+    """Precompute station periods and daily parameter coverage once at startup."""
+    global DATE_RANGE_CACHE, STATION_SUMMARY_CACHE
     try:
-        agg = (
-            df.group_by([pl.col("region_name"), pl.col("station_name")])
-              .agg([
-                  pl.col("date").min().alias("min_date"),
-                  pl.col("date").max().alias("max_date"),
-              ])
-              .collect(engine="streaming")
-        )
-        cache: dict[tuple[str, str], tuple[str | None, str | None]] = {}
-        for r, s, mn, mx in zip(
-            agg["region_name"].to_list(),
-            agg["station_name"].to_list(),
-            agg["min_date"].to_list(),
-            agg["max_date"].to_list(),
-        ):
-            cache[(str(r), str(s))] = (str(mn) if mn is not None else None, str(mx) if mx is not None else None)
-        DATE_RANGE_CACHE = cache
+        STATION_SUMMARY_CACHE = build_station_summaries(df)
+        DATE_RANGE_CACHE = {
+            key: (
+                summary.start_date.isoformat() if summary.start_date else None,
+                summary.end_date.isoformat() if summary.end_date else None,
+            )
+            for key, summary in STATION_SUMMARY_CACHE.items()
+        }
     except Exception as e:
-        # If this fails for any reason, keep cache empty and fall back to on-demand queries (safe).
-        print("Error building date range cache:", e)
+        print("Error building station summary cache:", e)
+        STATION_SUMMARY_CACHE = {}
         DATE_RANGE_CACHE = {}
 
 try:
@@ -221,7 +214,7 @@ except Exception as e:
     REGION_TO_STATIONS = {}
 
 try:
-    _build_date_range_cache()
+    _build_station_summary_cache()
 except Exception:
     pass
 
@@ -612,6 +605,16 @@ def get_date_range(region_name: str, station_name: str) -> tuple[str | None, str
     """Return precomputed (min_date, max_date) for a station."""
     return DATE_RANGE_CACHE.get((region_name, station_name), (None, None))
 
+
+def build_station_summary_markup(region: str, station: str, downloadable: bool) -> InlineKeyboardMarkup:
+    markup = InlineKeyboardMarkup()
+    if downloadable:
+        markup.add(InlineKeyboardButton("📥 دانلود داده‌ها", callback_data=f"download|{region}|{station}"))
+    stations = get_stations_for(region)
+    page = stations.index(station) // PAGE_SIZE if station in stations else 0
+    markup.add(InlineKeyboardButton("🔙 برگشت به فهرست ایستگاه‌ها", callback_data=f"stations|{region}|{page}"))
+    return markup
+
 def build_keyboard(options: list[str], callback_prefix: str, page: int = 0) -> InlineKeyboardMarkup:
     """Build a paginated multi-column keyboard."""
     markup = InlineKeyboardMarkup()
@@ -915,7 +918,8 @@ def help_command(message):
         "ℹ️ *Help & Usage Guide*\n\n"
         "1️⃣ Use /start to begin.\n"
         "2️⃣ Select a province, then choose a synoptic station.\n"
-        "3️⃣ Download the available data (CSV + PDF).\n\n"
+        "3️⃣ Review the station's date range and coverage for each variable.\n"
+        "4️⃣ Press Download to receive the data (CSV + PDF), or Back to return to the stations.\n\n"
         "⚠️ Limit: One station per day per user.\n"
         "📌 This bot is for academic and research purposes only.",
         parse_mode="Markdown"
@@ -1474,8 +1478,17 @@ def callback_handler(call):
         return
 
     # ---------- Region selection ----------
-    if call.data.startswith("region|"):
-        region = call.data.split("|", 1)[1]
+    if call.data.startswith(("region|", "stations|")):
+        page = 0
+        if call.data.startswith("stations|"):
+            try:
+                _, region, page_str = call.data.split("|", 2)
+                page = max(0, int(page_str))
+            except ValueError:
+                safe_answer_callback_query(bot, call.id, "Invalid selection.", show_alert=True)
+                return
+        else:
+            region = call.data.split("|", 1)[1]
         daily_override = get_active_daily_override(user_id)
         if (
             daily_override
@@ -1494,8 +1507,10 @@ def callback_handler(call):
             bot.send_message(chat_id, "⚠️ No stations found for this province.")
             return
 
-        markup = build_keyboard(stations, f"station|{region}")
+        page = min(page, (len(stations) - 1) // PAGE_SIZE)
+        markup = build_keyboard(stations, f"station|{region}", page)
         markup.add(InlineKeyboardButton("🔙 Back to Provinces", callback_data="back_to_provinces"))
+        safe_answer_callback_query(bot, call.id)
         safe_edit_message_text(
             bot,
             f"🏞 Selected province: {region}\nPlease select a synoptic station:",
@@ -1507,14 +1522,34 @@ def callback_handler(call):
 
     # ---------- Station selection ----------
     if call.data.startswith("station|"):
-        # station|<region>|<station_name>
-        parts = call.data.split("|")
-        if len(parts) < 3:
-            bot.send_message(chat_id, "⚠️ Invalid selection.")
+        parts = call.data.split("|", 2)
+        if len(parts) != 3:
+            safe_answer_callback_query(bot, call.id, "⚠️ Invalid selection.", show_alert=True)
             return
 
-        region = parts[1]
-        station = parts[-1]
+        _, region, station = parts
+        summary = STATION_SUMMARY_CACHE.get((region, station))
+        if summary is None:
+            safe_answer_callback_query(bot, call.id, "خلاصه این ایستگاه در دسترس نیست؛ لطفاً بعداً دوباره تلاش کنید.", show_alert=True)
+            return
+
+        safe_answer_callback_query(bot, call.id)
+        safe_edit_message_text(
+            bot,
+            format_station_summary(summary),
+            chat_id,
+            message_id,
+            reply_markup=build_station_summary_markup(region, station, bool(summary.expected_days)),
+        )
+        return
+
+    # ---------- Explicit download (previewing a station does not use quota) ----------
+    if call.data.startswith("download|"):
+        parts = call.data.split("|", 2)
+        if len(parts) != 3 or (parts[1], parts[2]) not in STATION_SUMMARY_CACHE:
+            safe_answer_callback_query(bot, call.id, "⚠️ Invalid selection.", show_alert=True)
+            return
+        _, region, station = parts
 
         # Keep the quota check and successful log sequential per user. This
         # prevents two simultaneous button taps from both consuming the final
@@ -1538,7 +1573,6 @@ def callback_handler(call):
 
             safe_answer_callback_query(bot, call.id)
             answered = True
-            bot.send_message(chat_id, f"🌡 Selected station: {station}\nData available from {min_date} to {max_date}")
 
             try:
                 bot.send_message(7690029281, f"- 👤 {username} (ID: {user_id})\n  📍{station}\n")
@@ -1550,9 +1584,7 @@ def callback_handler(call):
             log_download(user_id, username, station)
             process_completed_override_notifications(user_id)
 
-        # Offer start menu again (single message)
-        markup = build_region_menu(user_id)
-        bot.send_message(chat_id, "Please select a province again:", reply_markup=markup)
+        # Keep the summary and its back button available after the download.
         return
 
     # Fallback: ensure callback is answered (removes Telegram loading state)
